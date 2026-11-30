@@ -164,6 +164,211 @@
     }, 6000);
   }
 
+  // ---------- 푸시 알림 (웹 푸시) ----------
+  var PUSH = {
+    supported: ('serviceWorker' in navigator) && ('PushManager' in window) && ('Notification' in window),
+    isIOS: /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1),
+    standalone: (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true,
+    subscribed: false,
+    busy: false,
+    serverEnabled: true,
+    syncedKey: '',
+    error: '',
+  };
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('/sw.js').catch(function () {});
+    });
+  }
+
+  function urlBase64ToUint8Array(base64String) {
+    var padding = '='.repeat((4 - base64String.length % 4) % 4);
+    var base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    var raw = atob(base64);
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  // 이 기기가 어떤 역할/현장으로 알림을 받을지 식별하는 값 (바뀌면 서버에 다시 등록)
+  function pushIdentityKey() {
+    if (STATE.me.role === 'ceo' || STATE.me.role === 'accountant') return STATE.me.role;
+    if (STATE.view === 'MANAGER' && STATE.manager.siteId) return 'manager:' + STATE.manager.siteId + ':' + STATE.manager.name;
+    return '';
+  }
+
+  function pushRegisterOnServer(sub) {
+    return api('POST', '/api/push/subscribe', {
+      subscription: sub.toJSON(),
+      site_id: STATE.manager.siteId || '',
+      name: STATE.me.role ? STATE.me.name : STATE.manager.name,
+    });
+  }
+
+  // 구독을 만들고(없으면) 서버에 등록. 권한이 이미 허용된 상태에서만 호출.
+  function pushEnsureSubscribed() {
+    PUSH.busy = true;
+    return api('GET', '/api/push/public-key').then(function (info) {
+      PUSH.serverEnabled = !!info.enabled;
+      if (!info.enabled) throw new Error('서버에 알림 설정이 아직 되어 있지 않습니다.');
+      return navigator.serviceWorker.register('/sw.js').then(function () { return navigator.serviceWorker.ready; }).then(function (reg) {
+        return reg.pushManager.getSubscription().then(function (existing) {
+          if (existing) return existing;
+          return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(info.publicKey) });
+        }).catch(function () {
+          // 이전 키로 만든 구독이 남아있어 실패한 경우 정리 후 재구독
+          return reg.pushManager.getSubscription().then(function (old) { return old ? old.unsubscribe() : null; }).then(function () {
+            return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(info.publicKey) });
+          });
+        });
+      });
+    }).then(function (sub) {
+      return pushRegisterOnServer(sub).then(function () { PUSH.subscribed = true; PUSH.error = ''; });
+    }).catch(function (err) {
+      PUSH.subscribed = false;
+      PUSH.error = err.message || '알림 설정에 실패했습니다.';
+    }).then(function () {
+      PUSH.busy = false;
+      updatePushBanner();
+    });
+  }
+
+  // 이미 허용된 기기는 화면이 그려질 때 자동으로 현재 역할/현장 기준으로 서버 등록을 갱신
+  function pushUserOff() { try { return localStorage.getItem('psx_push_off') === '1'; } catch (e) { return false; } }
+  function pushSetUserOff(v) { try { if (v) localStorage.setItem('psx_push_off', '1'); else localStorage.removeItem('psx_push_off'); } catch (e) {} }
+
+  function pushAutoSync() {
+    if (!PUSH.supported || Notification.permission !== 'granted' || PUSH.busy || pushUserOff()) return;
+    var key = pushIdentityKey();
+    if (!key || key === PUSH.syncedKey) return;
+    PUSH.syncedKey = key;
+    pushEnsureSubscribed();
+  }
+
+  function pushEnable() {
+    if (PUSH.busy) return;
+    pushSetUserOff(false);
+    // 권한 요청은 사용자의 클릭 직후 바로 호출해야 iOS에서 팝업이 뜸
+    var p = Notification.requestPermission();
+    PUSH.busy = true;
+    updatePushBanner();
+    Promise.resolve(p).then(function (perm) {
+      PUSH.busy = false;
+      if (perm === 'granted') {
+        PUSH.syncedKey = pushIdentityKey();
+        return pushEnsureSubscribed().then(function () {
+          if (PUSH.subscribed) toast('알림이 켜졌습니다.');
+        });
+      }
+      updatePushBanner();
+    });
+  }
+
+  function pushDisable() {
+    pushSetUserOff(true); // 사용자가 직접 끈 경우, 자동으로 다시 켜지지 않게 기억
+    return navigator.serviceWorker.getRegistration('/').then(function (reg) {
+      return reg ? reg.pushManager.getSubscription() : null;
+    }).then(function (sub) {
+      if (!sub) return null;
+      var endpoint = sub.endpoint;
+      return sub.unsubscribe().then(function () {
+        return api('POST', '/api/push/unsubscribe', { endpoint: endpoint });
+      });
+    }).catch(function () {}).then(function () {
+      PUSH.subscribed = false;
+      PUSH.syncedKey = '';
+      updatePushBanner();
+    });
+  }
+
+  // 로그아웃할 때 이 기기를 서버 알림 대상에서 빼서, 다른 사람 알림이 계속 오지 않게 함
+  function pushDetach() {
+    PUSH.syncedKey = '';
+    if (!PUSH.supported) return Promise.resolve();
+    return navigator.serviceWorker.getRegistration('/').then(function (reg) {
+      return reg ? reg.pushManager.getSubscription() : null;
+    }).then(function (sub) {
+      if (!sub) return null;
+      return api('POST', '/api/push/unsubscribe', { endpoint: sub.endpoint });
+    }).catch(function () {});
+  }
+
+  function openPushGuide(mode) {
+    var steps;
+    if (mode === 'denied') {
+      steps = PUSH.isIOS
+        ? ['아이폰 "설정" 앱 열기', '"알림" → "지출결의" 선택', '"알림 허용"을 켜기']
+        : ['휴대폰 "설정" → "앱" → "지출결의"(또는 Chrome) 선택', '"알림"을 허용으로 변경', '이 화면으로 돌아와 새로고침'];
+    } else {
+      steps = [
+        '아이폰은 iOS 16.4 이상이어야 합니다. (설정 → 일반 → 정보에서 확인)',
+        '"사파리(Safari)"로 이 주소를 엽니다. (카톡/크롬 안에서 열었다면 주소를 복사해 사파리에서 열기)',
+        '화면 아래 가운데 공유 버튼(네모에 화살표)을 누르고 "홈 화면에 추가"를 선택 → "추가"',
+        '홈 화면에 생긴 "지출결의" 아이콘으로 앱을 엽니다. (사파리가 아니라 이 아이콘으로 열어야 합니다)',
+        '화면 위쪽의 "알림 켜기"를 누르고 "허용"을 선택합니다.',
+      ];
+    }
+    var overlay = h('div', { class: 'push-guide-overlay', onclick: function (e) { if (e.target === overlay) overlay.remove(); } }, [
+      h('div', { class: 'push-guide' }, [
+        h('h3', {}, [mode === 'denied' ? '알림 허용 방법' : '아이폰에서 알림 받는 방법']),
+        h('ol', {}, steps.map(function (t) { return h('li', {}, [t]); })),
+        h('button', { class: 'btn btn-secondary', style: 'width:100%;margin-top:12px;', onclick: function () { overlay.remove(); } }, ['닫기']),
+      ]),
+    ]);
+    document.body.appendChild(overlay);
+  }
+
+  function buildPushBanner() {
+    var wrap = h('div', { id: 'pushBanner', class: 'push-banner' }, []);
+    if (!PUSH.supported) {
+      if (PUSH.isIOS && !PUSH.standalone) {
+        wrap.classList.add('warn');
+        wrap.appendChild(h('div', { class: 'push-text' }, ['📱 아이폰은 "홈 화면에 추가"를 해야 알림을 받을 수 있어요.']));
+        wrap.appendChild(h('button', { class: 'push-btn', onclick: function () { openPushGuide('ios'); } }, ['방법 보기']));
+      } else {
+        wrap.classList.add('muted');
+        wrap.appendChild(h('div', { class: 'push-text' }, ['이 브라우저는 알림을 지원하지 않습니다.']));
+      }
+      return wrap;
+    }
+    if (Notification.permission === 'denied') {
+      wrap.classList.add('warn');
+      wrap.appendChild(h('div', { class: 'push-text' }, ['🔕 알림이 차단되어 있어요.']));
+      wrap.appendChild(h('button', { class: 'push-btn', onclick: function () { openPushGuide('denied'); } }, ['허용 방법']));
+      return wrap;
+    }
+    if (Notification.permission === 'granted' && PUSH.subscribed) {
+      wrap.classList.add('ok');
+      wrap.appendChild(h('div', { class: 'push-text' }, ['🔔 알림 켜짐']));
+      wrap.appendChild(h('button', { class: 'push-link', onclick: function () { pushDisable(); } }, ['끄기']));
+      return wrap;
+    }
+    if (PUSH.error) {
+      wrap.classList.add('warn');
+      wrap.appendChild(h('div', { class: 'push-text' }, ['알림 설정 실패: ' + PUSH.error]));
+      wrap.appendChild(h('button', { class: 'push-btn', onclick: function () { PUSH.error = ''; pushEnable(); } }, ['다시 시도']));
+      return wrap;
+    }
+    wrap.appendChild(h('div', { class: 'push-text' }, ['🔔 새 요청·승인 소식을 폰 알림으로 받아보세요.']));
+    wrap.appendChild(h('button', { class: 'push-btn', disabled: PUSH.busy, onclick: pushEnable }, [PUSH.busy ? '설정 중…' : '알림 켜기']));
+    return wrap;
+  }
+
+  function updatePushBanner() {
+    var old = document.getElementById('pushBanner');
+    if (old && old.parentNode) old.parentNode.replaceChild(buildPushBanner(), old);
+  }
+
+  // 화면(topbar) 바로 아래에 알림 배너를 끼워 넣는다
+  function attachPushBanner(root) {
+    var top = root.firstChild;
+    var banner = buildPushBanner();
+    if (top && top.nextSibling) root.insertBefore(banner, top.nextSibling);
+    else root.appendChild(banner);
+    pushAutoSync();
+  }
+
   // ---------- root render ----------
   var app = document.getElementById('app');
 
@@ -171,18 +376,23 @@
     unsavedCheckers = [];
     app.innerHTML = '';
     if (STATE.view === 'ROLE_SELECT') { app.appendChild(viewRoleSelect()); return; }
-    if (STATE.view === 'MANAGER') { app.appendChild(viewManager()); return; }
+    if (STATE.view === 'MANAGER') {
+      var mv = viewManager();
+      app.appendChild(mv);
+      if (STATE.manager.siteId) attachPushBanner(mv);
+      return;
+    }
     if (STATE.view === 'CEO_LOGIN') { app.appendChild(viewLogin('ceo', '대표', '0001 (변경됨일 수 있음)')); return; }
-    if (STATE.view === 'CEO_DASHBOARD') { app.appendChild(viewCeoDashboard()); return; }
+    if (STATE.view === 'CEO_DASHBOARD') { var cv = viewCeoDashboard(); app.appendChild(cv); attachPushBanner(cv); return; }
     if (STATE.view === 'ACCOUNTANT_LOGIN') { app.appendChild(viewLogin('accountant', '경리', '1000 (변경됨일 수 있음)')); return; }
-    if (STATE.view === 'ACCOUNTANT_DASHBOARD') { app.appendChild(viewAccountantDashboard()); return; }
+    if (STATE.view === 'ACCOUNTANT_DASHBOARD') { var av = viewAccountantDashboard(); app.appendChild(av); attachPushBanner(av); return; }
   }
 
   function topbar(title, sub, onBack) {
     var right = null;
     if (STATE.me.role) {
       right = h('button', { onclick: function () {
-        api('POST', '/api/auth/logout').then(function () {
+        pushDetach().then(function () { return api('POST', '/api/auth/logout'); }).then(function () {
           STATE.me = { role: null, name: null };
           STATE.view = 'ROLE_SELECT';
           render();

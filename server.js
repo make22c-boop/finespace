@@ -9,6 +9,7 @@ const sitesRoutes = require('./routes/sites');
 const vendorsRoutes = require('./routes/vendors');
 const requestsRoutes = require('./routes/requests');
 const uploadRoutes = require('./routes/upload');
+const pushRoutes = require('./routes/push');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -40,9 +41,17 @@ app.use('/api/sites', sitesRoutes);
 app.use('/api/vendors', vendorsRoutes);
 app.use('/api/requests', requestsRoutes);
 app.use('/api/upload', uploadRoutes);
+app.use('/api/push', pushRoutes);
 
 app.get('/api/health', function (req, res) {
   res.json({ ok: true, time: Date.now() });
+});
+
+// 서비스워커는 캐시되지 않게 해서 업데이트가 바로 반영되도록 함
+app.get('/sw.js', function (req, res) {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Service-Worker-Allowed', '/');
+  res.type('application/javascript').sendFile(path.join(__dirname, 'public', 'sw.js'));
 });
 
 app.use(express.static(path.join(__dirname, 'public')));

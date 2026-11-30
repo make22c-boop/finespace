@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const ExcelJS = require('exceljs');
 const pool = require('../db/pool');
 const { requireRole } = require('../middleware/auth');
+const push = require('../lib/push');
 
 const router = express.Router();
 
@@ -207,6 +208,15 @@ router.post('/', async function (req, res) {
     );
 
     res.status(201).json(row);
+
+    // 푸시 알림 (응답 후 비동기 발송, 실패해도 요청 처리에는 영향 없음)
+    const sum = push.summary(row);
+    if (is_urgent) {
+      push.notifyRole('accountant', '🚨 초긴급 지출요청', sum + ' · ' + urgent_reason, id);
+      push.notifyRole('ceo', '🚨 초긴급 지출 (자동승인)', sum + ' · ' + urgent_reason, id);
+    } else {
+      push.notifyRole('ceo', request_type === 'labor' ? '새 노무비 승인요청' : '새 지출 승인요청', sum, id);
+    }
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'server_error' });
@@ -278,6 +288,10 @@ router.put('/:id', async function (req, res) {
     );
     const { rows: updated } = await pool.query('SELECT * FROM requests WHERE id = $1', [req.params.id]);
     res.json(updated[0]);
+
+    if (current.status === 'revision_requested') {
+      push.notifyRole('accountant', '보완 완료 · 재전송', push.summary(updated[0]), req.params.id);
+    }
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'server_error' });
@@ -302,6 +316,15 @@ router.post('/:id/decide', requireRole('ceo'), async function (req, res) {
     );
     const { rows: updated } = await pool.query('SELECT * FROM requests WHERE id = $1', [req.params.id]);
     res.json(updated[0]);
+
+    const r = updated[0];
+    const sum = push.summary(r);
+    if (decision === 'approved') {
+      push.notifyRole('accountant', '승인됨 · 지급 처리 필요', sum, r.id);
+      push.notifySite(r.site_id, '승인되었습니다', sum, r.id);
+    } else {
+      push.notifySite(r.site_id, '반려되었습니다', sum + (r.ceo_comment ? ' · ' + r.ceo_comment : ''), r.id);
+    }
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'server_error' });
@@ -328,6 +351,8 @@ router.post('/:id/request-revision', requireRole('accountant'), async function (
     );
     const { rows: updated } = await pool.query('SELECT * FROM requests WHERE id = $1', [req.params.id]);
     res.json(updated[0]);
+
+    push.notifySite(updated[0].site_id, '보완요청이 도착했습니다', push.summary(updated[0]) + ' · ' + comment, req.params.id);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'server_error' });
@@ -346,6 +371,10 @@ router.post('/:id/schedule-pay', requireRole('accountant'), async function (req,
     await pool.query('UPDATE requests SET scheduled_pay_date=$1 WHERE id=$2', [scheduled_pay_date, req.params.id]);
     const { rows: updated } = await pool.query('SELECT * FROM requests WHERE id = $1', [req.params.id]);
     res.json(updated[0]);
+
+    if (scheduled_pay_date) {
+      push.notifySite(updated[0].site_id, '지출 예정일이 지정되었습니다', push.summary(updated[0]) + ' · 예정일 ' + scheduled_pay_date, req.params.id);
+    }
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'server_error' });
@@ -367,6 +396,8 @@ router.post('/:id/pay', requireRole('accountant'), async function (req, res) {
     );
     const { rows: updated } = await pool.query('SELECT * FROM requests WHERE id = $1', [req.params.id]);
     res.json(updated[0]);
+
+    push.notifySite(updated[0].site_id, '지급 완료', push.summary(updated[0]), req.params.id);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'server_error' });

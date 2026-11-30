@@ -61,3 +61,18 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_requests_site ON requests(site_id);
 CREATE INDEX IF NOT EXISTS idx_requests_created ON requests(created_at);
+
+-- 모바일 푸시 알림(웹 푸시) 구독 정보
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id BIGSERIAL PRIMARY KEY,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  role TEXT NOT NULL, -- ceo | accountant | manager
+  site_id TEXT NOT NULL DEFAULT '',
+  user_name TEXT NOT NULL DEFAULT '',
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_push_role ON push_subscriptions(role);
+CREATE INDEX IF NOT EXISTS idx_push_site ON push_subscriptions(site_id);
