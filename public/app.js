@@ -42,15 +42,59 @@
     });
   }
 
+  // 첨부파일이 PDF인지 (URL 확장자로 판단)
+  function isPdfUrl(url) { return /\.pdf(\?|#|$)/i.test(String(url || '')); }
+
+  // 휴대폰 사진은 한 장에 5~10MB라 현장(LTE)에서 업로드가 오래 걸리거나 실패할 수 있음
+  // → 업로드 전에 긴 변 2000px / JPEG 품질 0.8 로 줄여서 올린다. (실패하면 원본 그대로 업로드)
+  function compressImage(file) {
+    return new Promise(function (resolve) {
+      try {
+        if (!file || !/^image\/(jpeg|png|webp)$/i.test(file.type) || file.size < 1.5 * 1024 * 1024) { resolve(file); return; }
+        var objUrl = URL.createObjectURL(file);
+        var img = new Image();
+        img.onload = function () {
+          try {
+            var MAX = 2000;
+            var w = img.naturalWidth, hgt = img.naturalHeight;
+            var scale = Math.min(1, MAX / Math.max(w, hgt));
+            var canvas = document.createElement('canvas');
+            canvas.width = Math.round(w * scale); canvas.height = Math.round(hgt * scale);
+            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(objUrl);
+            canvas.toBlob(function (blob) {
+              if (!blob || blob.size >= file.size) { resolve(file); return; }
+              var name = (file.name || 'photo').replace(/\.[^.]+$/, '') + '.jpg';
+              try { resolve(new File([blob], name, { type: 'image/jpeg' })); }
+              catch (e) { blob.name = name; resolve(blob); }
+            }, 'image/jpeg', 0.8);
+          } catch (e) { URL.revokeObjectURL(objUrl); resolve(file); }
+        };
+        img.onerror = function () { URL.revokeObjectURL(objUrl); resolve(file); };
+        img.src = objUrl;
+      } catch (e) { resolve(file); }
+    });
+  }
+
   function uploadPhoto(file) {
-    var fd = new FormData();
-    fd.append('photo', file);
-    return fetch('/api/upload', { method: 'POST', credentials: 'include', body: fd }).then(function (res) {
-      return res.json().then(function (data) {
-        if (!res.ok) throw new Error(data.message || '업로드 실패');
+    return compressImage(file).then(function (f) {
+      var fd = new FormData();
+      fd.append('photo', f, f.name || file.name || 'photo.jpg');
+      return fetch('/api/upload', { method: 'POST', credentials: 'include', body: fd });
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) throw new Error(data.message || ('업로드 실패 (' + res.status + ')'));
         return data.url;
       });
     });
+  }
+
+  // 첨부 미리보기/목록에서 PDF는 이미지 대신 문서 아이콘 타일로 보여준다
+  function attachmentTile(url, cls, onImgClick) {
+    if (isPdfUrl(url)) {
+      return h('a', { class: cls + ' attach-pdf', href: url, target: '_blank', rel: 'noopener' }, ['📄', h('span', {}, ['PDF'])]);
+    }
+    return h('img', { class: cls, src: url, alt: '증빙 사진', onclick: onImgClick || null }, []);
   }
 
   // ---------- formatting ----------
@@ -801,7 +845,9 @@
         photoPreview.innerHTML = '';
         draft.photoUrls.forEach(function (url, idx) {
           photoPreview.appendChild(h('div', { class: 'photo-thumb' }, [
-            h('img', { src: url, alt: '첨부 사진' }, []),
+            isPdfUrl(url)
+              ? h('a', { class: 'attach-pdf', href: url, target: '_blank', rel: 'noopener' }, ['📄', h('span', {}, ['PDF'])])
+              : h('img', { src: url, alt: '첨부 사진' }, []),
             h('button', {
               type: 'button', class: 'photo-thumb-remove',
               onclick: function () {
@@ -814,36 +860,46 @@
         });
       }
       renderPhotoPreview();
-      box.appendChild(h('input', {
-        type: 'file', accept: 'image/*', capture: 'environment', multiple: true,
-        onchange: function (e) {
-          var files = Array.prototype.slice.call(e.target.files || []);
-          if (!files.length) return;
-          uploading = true;
-          var total = files.length, done = 0;
-          photoStatus.textContent = '업로드 중... (0/' + total + ')';
-          var uploadNext = function (i) {
-            if (i >= files.length) {
-              uploading = false;
-              photoStatus.textContent = photoStatusText();
-              renderPhotoPreview();
-              e.target.value = '';
-              return;
-            }
-            uploadPhoto(files[i]).then(function (url) {
-              draft.photoUrls.push(url);
-              done++;
-              photoStatus.textContent = '업로드 중... (' + done + '/' + total + ')';
-              uploadNext(i + 1);
-            }).catch(function (err) {
-              uploading = false;
-              photoStatus.textContent = '업로드 실패: ' + err.message;
-              renderPhotoPreview();
-            });
-          };
-          uploadNext(0);
-        },
-      }, []));
+      // [수정] 예전에는 capture="environment" 때문에 휴대폰에서 카메라만 열리고 갤러리 선택이 불가능했음.
+      //   → '카메라 촬영' / '갤러리·파일 선택' 버튼을 분리. 갤러리 쪽은 capture 없이 사진 여러 장 + PDF 선택 가능.
+      function handleAttachChange(e) {
+        var input = e.target;
+        var files = Array.prototype.slice.call(input.files || []);
+        input.value = ''; // 같은 파일을 다시 골라도 동작하도록 바로 초기화
+        if (!files.length) return;
+        uploading = true;
+        var total = files.length, done = 0, failed = [];
+        photoStatus.textContent = '업로드 중... (0/' + total + ')';
+        var uploadNext = function (i) {
+          if (i >= files.length) {
+            uploading = false;
+            photoStatus.textContent = photoStatusText() + (failed.length ? (' · 실패 ' + failed.length + '건: ' + failed.join(', ')) : '');
+            renderPhotoPreview();
+            return;
+          }
+          uploadPhoto(files[i]).then(function (url) {
+            draft.photoUrls.push(url);
+            renderPhotoPreview();
+          }).catch(function (err) {
+            failed.push((files[i].name || ('파일' + (i + 1))) + '(' + err.message + ')');
+          }).then(function () {
+            done++;
+            photoStatus.textContent = '업로드 중... (' + done + '/' + total + ')';
+            uploadNext(i + 1);
+          });
+        };
+        uploadNext(0);
+      }
+      box.appendChild(h('div', { class: 'attach-btn-row' }, [
+        h('label', { class: 'btn attach-btn' }, [
+          '📷 카메라 촬영',
+          h('input', { type: 'file', accept: 'image/*', capture: 'environment', class: 'attach-input', onchange: handleAttachChange }, []),
+        ]),
+        h('label', { class: 'btn attach-btn' }, [
+          '🖼️ 갤러리·파일 선택',
+          h('input', { type: 'file', accept: 'image/*,application/pdf', multiple: 'multiple', class: 'attach-input', onchange: handleAttachChange }, []),
+        ]),
+      ]));
       box.appendChild(photoStatus);
       box.appendChild(photoPreview);
 
@@ -1053,10 +1109,7 @@
     if (cardPhotoUrls.length) {
       var photoRow = h('div', { class: 'req-photo-row' }, []);
       cardPhotoUrls.forEach(function (url) {
-        photoRow.appendChild(h('img', {
-          class: 'req-photo', src: url, alt: '증빙 사진',
-          onclick: function () { openPhotoLightbox(url); },
-        }, []));
+        photoRow.appendChild(attachmentTile(url, 'req-photo', function () { openPhotoLightbox(url); }));
       });
       card.appendChild(photoRow);
     }
@@ -1421,7 +1474,11 @@
       area.appendChild(h('div', { class: 'evidence-title' }, ['첨부 증빙자료 (' + printPhotoUrls.length + '장)']));
       var evidenceRow = h('div', { class: 'evidence-photo-row' }, []);
       printPhotoUrls.forEach(function (url) {
-        evidenceRow.appendChild(h('img', { class: 'evidence-photo', src: url }, []));
+        if (isPdfUrl(url)) {
+          evidenceRow.appendChild(h('div', { class: 'evidence-pdf' }, ['📄 PDF 첨부: ', h('a', { href: url, target: '_blank', rel: 'noopener' }, [url.split('/').pop()])]));
+        } else {
+          evidenceRow.appendChild(h('img', { class: 'evidence-photo', src: url }, []));
+        }
       });
       area.appendChild(evidenceRow);
     } else {
